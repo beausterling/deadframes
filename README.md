@@ -28,9 +28,15 @@ That is a real run on an M2 Mac mini, with the folder already in the system's fi
 
 ## Install
 
-macOS 15+ on Apple silicon: download `deadframes-macos-arm64.tar.gz` from
-[Releases](https://github.com/beausterling/deadframes/releases), unpack it and run `./deadframes ~/Projects`.
-The program isn't notarized by Apple, so macOS may block a copy downloaded in a browser. Building it yourself avoids that.
+You need a Mac with Apple silicon (M1 or newer) on macOS 15 or later. In Terminal:
+
+```sh
+curl -L https://github.com/beausterling/deadframes/releases/latest/download/deadframes-macos-arm64.tar.gz | tar xz
+./deadframes ~/Projects
+```
+
+Swap `~/Projects` for the folder you want to check. The program isn't notarized by Apple, so macOS may block a copy
+downloaded in a browser. The command above avoids that, and so does building it yourself.
 
 From source, with [Blood](https://blood-lang.org) 0.0.26:
 
