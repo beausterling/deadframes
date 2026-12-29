@@ -1,0 +1,6 @@
+Package {
+    name: "deadframes"
+    version: "0.1.0"
+    entry: "deadframes.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler]
+}

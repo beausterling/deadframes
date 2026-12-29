@@ -1,0 +1,47 @@
+namespace deadframes
+
+test "numbered images form a run" {
+    assert run_of("f_0001.png") == .Some("f_#.png")
+    assert run_of("0042.JPG") == .Some("#.JPG")
+    assert run_of("photo-1.png") == .None
+    assert run_of("take_0001.mp4") == .None
+    assert run_of("README") == .None
+}
+
+test "sizes and counts read well" {
+    assert commas(0) == "0"
+    assert commas(999) == "999"
+    assert commas(1355896) == "1,355,896"
+    assert human(1961000000) == "1.9 GB"
+    assert human(644000000) == "644 MB"
+}
+
+test "bad options are refused" {
+    assert parse_args(["--min"]).is_none()
+    assert parse_args(["--min", "0"]).is_none()
+    assert parse_args(["--what"]).is_none()
+    let o = parse_args(["renders", "--min", "24"]) ?? Options {}
+    assert o.root == "renders"
+    assert o.min == 24
+}
+
+test "a broken video index is zero frames, not a crash" (seed: u64, mut random: std.Tape) {
+    let junk: Vec<u8> = []
+    for _ in 0..random.pick(200) { junk.push(random.pick(256).to_u8()) }
+    let n = frames_in_moov(junk)
+    assert n <= 4294967295
+}
+
+test "only runs at or over the minimum are reported" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("p/frames")?
+        for i in 100..105 { std.sys.write_text("p/frames/f_$i.png", "1234567890")? }
+        std.sys.write_text("p/frames/notes.txt", "hi")?
+        let hit = read_folder("p/frames", 5)
+        assert hit.sequences.len() == 1
+        assert hit.sequences[0].frames == 5
+        assert hit.sequences[0].bytes == 50
+        assert hit.files == 6
+        assert read_folder("p/frames", 6).sequences.is_empty()
+    }
+}

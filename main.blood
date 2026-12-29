@@ -1,0 +1,349 @@
+/// deadframes: find leftover render frames, and the ones that sit next to a video of the same length.
+/// It only reads. It never deletes, moves or changes a file.
+namespace deadframes
+
+const HELP: str = "deadframes: find leftover render frames on your disk\n\nusage: deadframes [DIR] [--min N] [--all]\n\n  DIR       folder to scan (default: the current one)\n  --min N   smallest run of numbered images to report (default 100)\n  --all     list every folder, not just the 5 biggest\n\nA green line means a video in that folder, or up to two folders above it, has\nexactly the same number of frames. That is a strong hint, not proof: look before\nyou delete. deadframes itself only reads. It never deletes.\n"
+
+/// A numbered run of images in one folder.
+pub struct Sequence {
+    pub dir: str
+    pub frames: u64
+    pub bytes: u64
+}
+
+/// What one folder holds.
+pub struct Folder {
+    pub dirs: Vec<str>
+    pub videos: Vec<str>
+    pub sequences: Vec<Sequence>
+    pub files: u64
+    pub unreadable: u64
+}
+
+/// The image run a file name belongs to (`shot_0012.png` is in `shot_#.png`), if it has 3+ digits.
+pub fn run_of(name: str) -> Option<str> {
+    let dot = extension_at(name)
+    if dot == 0 || !is_image(name[dot + 1..]) { return .None }
+    let start = dot
+    while start > 0 && name.byte(start - 1) >= '0' && name.byte(start - 1) <= '9' { start -= 1 }
+    if dot - start < 3 { return .None }
+    let head: view str = name[..start]
+    let tail: view str = name[dot..]
+    .Some("$head#$tail")
+}
+
+/// Offset of the last dot, or 0 when there is no extension.
+priv fn extension_at(name: str) -> u64 {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' { return i }
+    }
+    0
+}
+
+priv fn same_word(a: str, lower: str) -> bool {
+    if a.len() != lower.len() { return false }
+    for i in 0..a.len() {
+        let c = a.byte(i)
+        let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if low != lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_image(ext: str) -> bool {
+    for e in ["png", "jpg", "jpeg", "webp", "exr", "tif", "tiff", "dpx", "tga", "bmp"] {
+        if same_word(ext, e) { return true }
+    }
+    false
+}
+
+priv fn is_video(name: str) -> bool {
+    let dot = extension_at(name)
+    if dot == 0 { return false }
+    for e in ["mp4", "mov", "m4v"] {
+        if same_word(name[dot + 1..], e) { return true }
+    }
+    false
+}
+
+/// Read one folder. A folder that can't be opened counts as unreadable.
+pub fn read_folder(dir: str, min: u64) -> Folder needs { std.sys.Fs } {
+    let out = Folder { dirs: [], videos: [], sequences: [], files: 0, unreadable: 0 }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            out.unreadable = 1
+            return out
+        }
+    }
+    let runs: Map<str, u64> = Map.new()
+    for e in entries {
+        match e.kind {
+            .Dir => out.dirs.push(std.path.join(dir, e.name))
+            .File => {
+                out.files += 1
+                if is_video(e.name) { out.videos.push(std.path.join(dir, e.name)) }
+                if run_of(e.name) is .Some(run) {
+                    let n = runs.lookup(run) ?? 0
+                    runs.insert(run.clone(), n + 1)
+                }
+            }
+            _ => {}
+        }
+    }
+    for run in runs.keys_view() {
+        let frames = runs.lookup(run) ?? 0
+        if frames < min { continue }
+        let bytes: u64 = 0
+        for e in entries {
+            if run_of(e.name) == .Some(run.clone()) { bytes += size_of(std.path.join(dir, e.name)) }
+        }
+        out.sequences.push(Sequence { dir: dir.clone(), frames: frames, bytes: bytes })
+    }
+    out
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+priv fn be32(b: [u8], at: u64) -> u64 {
+    if at + 4 > b.len() { return 0 }
+    b[at].to_u64() * 16777216 + b[at + 1].to_u64() * 65536 + b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+}
+
+priv fn tag_is(b: [u8], at: u64, tag: str) -> bool {
+    if at + 4 > b.len() { return false }
+    for i in 0..4 {
+        if b[at + i] != tag.byte(i) { return false }
+    }
+    true
+}
+
+/// The child box `tag` inside `b[from..to]`, as (body start, end). (0, 0) when missing.
+priv fn child(b: [u8], from_at: u64, to: u64, tag: str) -> (u64, u64) {
+    let at = from_at
+    while at + 8 <= to {
+        let size = be32(b, at)
+        if size < 8 || at + size > to { return (0, 0) }
+        if tag_is(b, at + 4, tag) { return (at + 8, at + size) }
+        at += size
+    }
+    (0, 0)
+}
+
+/// Frame count of the first video track in an MP4/MOV `moov` body. 0 when there isn't one.
+pub fn frames_in_moov(b: [u8]) -> u64 {
+    let at: u64 = 0
+    while at + 8 <= b.len() {
+        let size = be32(b, at)
+        if size < 8 || at + size > b.len() { return 0 }
+        if tag_is(b, at + 4, "trak") {
+            let (mdia, mdia_end) = child(b, at + 8, at + size, "mdia")
+            let (hdlr, _) = child(b, mdia, mdia_end, "hdlr")
+            if hdlr > 0 && tag_is(b, hdlr + 8, "vide") {
+                let (minf, minf_end) = child(b, mdia, mdia_end, "minf")
+                let (stbl, stbl_end) = child(b, minf, minf_end, "stbl")
+                let (stsz, _) = child(b, stbl, stbl_end, "stsz")
+                return if stsz > 0 { be32(b, stsz + 8) } else { 0 }
+            }
+        }
+        at += size
+    }
+    0
+}
+
+/// Count the frames of an MP4/MOV from its index, without decoding it. 0 when it can't be read.
+pub fn video_frames(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        let len = std.sys.Fs.size(fd)?
+        let at: u64 = 0
+        let head = std.bytes.Bytes.new()
+        while at + 16 <= len {
+            head.clear()
+            if std.sys.Fs.read_at(fd, at, 16, mut head)? < 16 { return 0 }
+            let small = be32(head.view_of(), 0)
+            let wide = small == 1
+            let size = if wide { be32(head.view_of(), 8) * 4294967296 + be32(head.view_of(), 12) } else { small }
+            if size < 8 || size > len - at { return 0 }
+            if tag_is(head.view_of(), 4, "moov") {
+                if wide || size > 268435456 { return 0 }
+                let body = std.bytes.Bytes.new()
+                let want = size - 8
+                while body.len() < want {
+                    if std.sys.Fs.read_at(fd, at + 8 + body.len(), want - body.len(), mut body)? == 0 { return 0 }
+                }
+                return frames_in_moov(body.view_of())
+            }
+            at += size
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 0
+    }
+}
+
+priv fn parent_of(path: str) -> str {
+    std.path.parent(path) ?? ""
+}
+
+/// `1234567` as `1,234,567`.
+pub fn commas(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// Bytes as `1.9 GB`, `830 MB` or `12 KB` (decimal units, as Finder shows them).
+pub fn human(bytes: u64) -> str {
+    if bytes >= 1000000000 { return "${bytes / 1000000000}.${bytes % 1000000000 / 100000000} GB" }
+    if bytes >= 1000000 { return "${bytes / 1000000} MB" }
+    "${bytes / 1000} KB"
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = ""
+    for _ in s.len()..std.num.max(width, s.len()) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+/// `path` without the leading `root/`.
+priv fn under(root: str, path: str) -> str {
+    if path.len() <= root.len() + 1 || !path.starts_with(root) { return path.clone() }
+    let rest: view str = path[root.len() + 1..]
+    "$rest"
+}
+
+pub struct Options {
+    pub root: str = "."
+    pub min: u64 = 100
+    pub all_rows: bool = false
+    pub help: bool = false
+}
+
+pub fn parse_args(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--all" { o.all_rows = true }
+        else if a == "-h" || a == "--help" { o.help = true }
+        else if a == "--min" {
+            i += 1
+            if i >= args.len() { return .None }
+            o.min = std.num.parse_u64(args[i]) ?? 0
+            if o.min == 0 { return .None }
+        }
+        else if a.starts_with("-") { return .None }
+        else { o.root = std.path.normalize(a) }
+        i += 1
+    }
+    .Some(o)
+}
+
+/// Scan `o.root` and write the report.
+pub fn report(o: Options, color: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let min = o.min
+    let files: u64 = 0
+    let unreadable: u64 = 0
+    let found: Vec<Sequence> = []
+    let videos: Map<str, Vec<str>> = Map.new()
+    let level: Vec<str> = [o.root.clone()]
+    while !level.is_empty() {
+        let folders = std.tasks.par_map_dynamic(level, 4, { d => read_folder(d, min) })
+        let next: Vec<str> = []
+        for f in move folders {
+            files += f.files
+            unreadable += f.unreadable
+            for d in f.dirs { next.push(d.clone()) }
+            for v in f.videos { videos.push_entry(parent_of(v), v.clone()) }
+            for s in f.sequences { found.push(Sequence { dir: s.dir.clone(), frames: s.frames, bytes: s.bytes }) }
+        }
+        level = move next
+    }
+    found.sort_by({ a, b => if a.bytes > b.bytes { Ordering.Less } else if a.bytes < b.bytes { Ordering.Greater } else { Ordering.Equal } })
+
+    // Only videos near a frame folder are opened.
+    let near: Set<str> = Set.new()
+    for s in found {
+        let d = s.dir.clone()
+        for _ in 0..3 {
+            if videos.get_view(d) is .Some(vs) {
+                for v in vs { let _ = near.insert(v.clone()) }
+            }
+            d = parent_of(d)
+        }
+    }
+    let counts = std.tasks.par_map_dynamic(near.items_view(), 2, { v => video_frames(v) })
+    let length: Map<str, u64> = Map.new()
+    for i in 0..counts.len() { length.insert(near.items_view()[i].clone(), counts[i]) }
+
+    let dim = if color { "\x1b[2m" } else { "" }
+    let red = if color { "\x1b[1;31m" } else { "" }
+    let green = if color { "\x1b[32m" } else { "" }
+    let off = if color { "\x1b[0m" } else { "" }
+    let out = "\n"
+    let total: u64 = 0
+    let done: u64 = 0
+    let shown: u64 = 0
+    for s in found {
+        total += s.bytes
+        let match_name = ""
+        let d = s.dir.clone()
+        for _ in 0..3 {
+            if match_name.is_empty() && videos.get_view(d) is .Some(vs) {
+                for v in vs {
+                    if (length.lookup(v) ?? 0) == s.frames { match_name = under(d, v.clone()) }
+                }
+            }
+            d = parent_of(d)
+        }
+        if !match_name.is_empty() { done += s.bytes }
+        if !o.all_rows && shown >= 5 { continue }
+        shown += 1
+        out.push("$red${pad(human(s.bytes), 8)}$off  ${pad(commas(s.frames), 7)} frames  ${under(o.root, s.dir)}\n")
+        if !match_name.is_empty() { out.push("          $green✓ same frame count as $match_name$off\n") }
+    }
+    if found.len() > shown { out.push("$dim          … and ${found.len() - shown} more (--all)$off\n") }
+    let ms = (std.sys.Clock.now() - started) / 1000000
+    let tenths = ms % 1000 / 100
+    if found.is_empty() { out.push("No leftover frames here.\n") }
+    else {
+        out.push("\n$red${human(total)}$off of frames in ${found.len()} folders\n")
+        out.push("$green${human(done)}$off sits next to a video with the same frame count\n")
+    }
+    out.push("$dim${commas(files)} files checked in ${ms / 1000}.$tenths s. Nothing was deleted.$off\n")
+    if unreadable > 0 { out.push("$dim${commas(unreadable)} folders could not be opened.$off\n") }
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let .Some(o) = parse_args(std.os.args()) else {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    try {
+        if o.help {
+            std.sys.Stdio.write_out(HELP)?
+            return 0
+        }
+        if !std.sys.Fs.exists(o.root)? {
+            std.sys.Stdio.eprintln("deadframes: no such folder: ${o.root}")
+            return 1
+        }
+        let color = !std.sys.Env.var("NO_COLOR").is_some()
+        provide { std.tasks.PoolTasks } { report(o, color)? }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
