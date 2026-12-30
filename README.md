@@ -1,5 +1,7 @@
 # deadframes
 
+[![BloodPkg](https://bloodpkg.org/badge/beausterling/deadframes.svg)](https://bloodpkg.org/pkg/beausterling/deadframes/)
+
 Find the old render frames eating your disk. Written in [Blood](https://blood-lang.org).
 
 If you make videos with code, Blender or After Effects, every render can leave thousands of numbered images behind.
